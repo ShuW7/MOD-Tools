@@ -1,0 +1,13 @@
+diff --git a/UnityPy/helpers/CompressionHelper.py b/UnityPy/helpers/CompressionHelper.py
+index 922df19..e97174c 100644
+--- a/UnityPy/helpers/CompressionHelper.py
++++ b/UnityPy/helpers/CompressionHelper.py
+@@ -213,7 +213,7 @@ def chunk_based_compress(data: ByteString, block_info_flag: int, version: int) -
+         uncompressed_chunk = data[uncompressed_offset : uncompressed_offset + chunk_size]
+         compressed_chunk = compress_func(uncompressed_chunk)
+ 
+-        if len(compressed_data) >= chunk_size:  # compression has no effect, so store as uncompressed
++        if len(compressed_chunk) >= len(uncompressed_chunk):
+             compressed_chunk = uncompressed_chunk
+             chunk_flag = block_info_flag ^ switch
+ 

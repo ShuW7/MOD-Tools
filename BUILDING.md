@@ -9,9 +9,10 @@ is not on PATH. `QAQR_PY_PACKAGES` may point to a prepared directory containing
 the packages pinned in `python/requirements.txt`.
 
 The loader and runtime DLL are compiled from `native/` plus the MinHook submodule.
-UnityPy is imported unchanged from the QAQ-Revival fork, where the eager
-AudioClipConverter import is already excluded. No build-time source patch is
-applied. AudioClipConverter, fmod_toolkit and pyfmodex are excluded
+The build copies the pinned UnityPy fork into `build/python` and applies
+`tools/unitypy-lz4-chunks.patch` so each bundle block is stored raw only when
+compressing that block saves no space. Use the staged copy on `PYTHONPATH` when
+running the worker from source. AudioClipConverter, fmod_toolkit and pyfmodex are excluded
 from the frozen worker, and the output inventory rejects FMOD and legacy M4A
 binaries. This build supports image, Spine and voice conversion; AudioClip
 decoding remains excluded.
