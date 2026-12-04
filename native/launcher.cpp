@@ -115,7 +115,13 @@ int wmain(int argc, wchar_t** argv) {
             return 0;
         }
         if (argc != 4 || (std::wstring(argv[1]) != L"--check" && std::wstring(argv[1]) != L"--launch") || std::wstring(argv[2]) != L"--manifest") throw std::runtime_error("Usage: ArkLoader --check|--launch|--reload|--runtime-status --manifest <manifest.tsv>");
-        const auto manifest = ark::readManifest(argv[3], true);
+        ark::Manifest manifest;
+        try {
+            manifest = ark::readManifest(argv[3], std::wstring(argv[1]) == L"--check");
+        } catch (const std::exception& error) {
+            std::cout << "{\"success\":false,\"code\":\"manifest-invalid\",\"error\":" << ark::jsonString(error.what()) << "}";
+            return 1;
+        }
         if (manifest.partial && std::wstring(argv[1]) == L"--launch") throw std::runtime_error("Cannot launch from a partial reload patch");
         wchar_t executable[32768]{}; GetModuleFileNameW(nullptr, executable, 32768);
         auto runtime = ark::fs::path(executable).parent_path() / L"ArkRuntime.dll";

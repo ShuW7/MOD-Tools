@@ -516,7 +516,7 @@ DWORD WINAPI initialize(void*) {
         if (_wcsicmp(executable.filename().c_str(), L"Arknights.exe")) return 0;
         auto length = GetEnvironmentVariableW(L"QAQR_ARKNIGHTS_MANIFEST", location, 32768);
         if (!length || length >= 32768) return 0;
-        startupManifest = ark::readManifest(location, true);
+        startupManifest = ark::readManifest(location, false);
         if (startupManifest.partial || ark::normalized(startupManifest.game) != ark::normalized(executable)) return 0;
         statusDirectory = startupManifest.file.parent_path();
         ark::writeStatus(statusDirectory, "waiting-module", "Waiting for GameAssembly; no managed APIs have been called");

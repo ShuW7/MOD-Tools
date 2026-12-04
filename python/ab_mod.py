@@ -16,6 +16,8 @@ folder itself. ``bundle_root`` is the folder inside the Mod that holds the
 bundles; with ``auto_map_by_stem`` every file keeps its relative path below
 ``key_root``. When it is false, ``[map]`` maps a bundle key to a Mod file.
 """
+from bundle_paths import HOT, INSTALL, resolve_bundle
+
 import re
 from pathlib import Path, PurePosixPath
 
@@ -94,15 +96,12 @@ def key_root_relative(game_exe, key_root):
 
 
 def overlay_source(game_exe, game_relative):
-    """Downloaded PersistentData copy takes precedence over install data."""
+    """Resolve the physical replacement target for a configured game path."""
     game = game_root_of(game_exe)
-    marker = "Arknights_Data/StreamingAssets/AB/"
-    if game_relative.startswith(marker):
-        tail = game_relative[len(marker):]
-        tail = tail.split("/", 1)[1] if "/" in tail else ""
-        overlay = "Arknights_Data/PersistentData/Bundles/" + tail if tail else ""
-        if overlay and (game / overlay).is_file():
-            return overlay
+    for prefix in (INSTALL, HOT):
+        if game_relative.casefold().startswith(prefix.casefold() + "/"):
+            match = resolve_bundle([game / INSTALL, game / HOT], game_relative[len(prefix) + 1:])
+            return match[1].relative_to(game).as_posix() if match else None
     return game_relative if (game / game_relative).is_file() else None
 
 
@@ -150,10 +149,12 @@ def plan(config, game_exe):
     entries = bundle_entries(resolved)
     seen = {}
     for entry in entries:
-        if entry["game_relative"] in seen:
-            raise ValueError("Duplicate AssetBundle target: " + entry["game_relative"])
         source = overlay_source(game_exe, entry["game_relative"])
+        if source:
+            entry["game_relative"] = source
+        if entry["game_relative"].casefold() in seen:
+            raise ValueError("Duplicate AssetBundle target: " + entry["game_relative"])
         entry["source"] = source
         entry["valid"] = valid_bundle(entry["file"])
-        seen[entry["game_relative"]] = entry
+        seen[entry["game_relative"].casefold()] = entry
     return entries

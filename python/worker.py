@@ -430,7 +430,7 @@ def ab_report(root, config, request, output):
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         fingerprint.update(target.encode("utf-8"))
         fingerprint.update(bytes.fromhex(digest))
-        source = ab_mod.overlay_source(game_exe, target) if game_exe else None
+        source = entry.get("source")
         valid = ab_mod.valid_bundle(entry["file"])
         if not valid:
             warnings.append({"code": "abInvalidBundle", "file": entry["file"].name, "asset": target})
@@ -457,6 +457,34 @@ def ab_report(root, config, request, output):
 
 
 def run(request, *, payload_sink=None):
+    if request.get('action') == 'prepare-mods':
+        from bundle_builder import build_bundles
+        from original_index import OriginalIndex
+        roots = game_roots(request.get('gamePath'))
+        if not roots:
+            raise ValueError('Select the current Arknights.exe before preparing PC bundles')
+        game_root = Path(request['gamePath']).resolve().parent
+        index_path = Path(request['originalIndex']).resolve()
+        if index_path.is_relative_to(game_root):
+            raise ValueError('The original bundle index must be outside the game directory')
+        index = OriginalIndex(index_path, roots, request['gameVersion'])
+        results = []
+        jobs = json.loads(Path(request['planFile']).read_text(encoding='utf-8'))
+        for job in jobs:
+            try:
+                built = build_bundles({**job, 'gamePath': request['gamePath'], 'preparingMod': True}, index)
+                (Path(job['output']) / 'bundle-output.json').write_text(json.dumps(built['bundles']), encoding='utf-8')
+                results.append({'success': True})
+            except Exception as error:
+                results.append({'success': False, 'error': str(error)[:1000]})
+        index.save()
+        return {'success': True, 'results': results}
+    if request.get('action') == 'compose-bundles':
+        from bundle_builder import build_bundles
+        targets = json.loads(Path(request['planFile']).read_text(encoding='utf-8'))
+        built = build_bundles({**request, 'preparedTargets': targets})
+        (Path(request['output']) / 'bundle-output.json').write_text(json.dumps(built['bundles']), encoding='utf-8')
+        return {'success': True}
     if request.get("action") == "build-bundles":
         from bundle_builder import build_bundles
         return build_bundles(request)
@@ -472,7 +500,7 @@ def run(request, *, payload_sink=None):
     if ab_config is not None:
         return ab_report(root, ab_config, request, output)
     inputs = source_files(root)
-    bindings = read_bindings(root)
+    bindings = read_bindings(root, roots)
     voice_hints = voice.read_hints(root)
     hint_character = next(iter(character_hints(request)), "") or voice_hints.get("character", "")
     bundles = [file for file in inputs if file.suffix.lower() in BUNDLE_EXTS]

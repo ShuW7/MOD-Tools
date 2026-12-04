@@ -7,13 +7,28 @@ class Paths(unittest.TestCase):
   base=Path(os.environ.get('QAQR_TEST_TMP',tempfile.gettempdir())).resolve()
   self.temp=tempfile.TemporaryDirectory(dir=base);self.root=Path(self.temp.name)
   assert self.root.resolve().is_relative_to(base)
-  self.roots=[self.root/'download',self.root/'installed']
+  self.roots=[self.root/'installed',self.root/'download']
  def tearDown(self):self.temp.cleanup();_bundle_index.cache_clear()
  def file(self,root,relative):
   file=root/relative;file.parent.mkdir(parents=True,exist_ok=True);file.write_bytes(b'test');return file
- def test_generic_suffix_and_download_precedence(self):
+ def test_generic_suffix_and_install_precedence(self):
   self.file(self.roots[1],'avg/imgs/cg.ab');expected=self.file(self.roots[0],'avg/imgs/cg.ab')
   self.assertEqual(current_bundles(self.roots,set(),['wrapper/imgs/cg.ab']),[('avg/imgs/cg.ab',expected)])
+ def test_portrait_alias_resolves_to_installed_page(self):
+  from appearance_assets import inventory
+  from pc_layout import game_roots
+  from ab_mod import overlay_source
+  exe=self.root/'Arknights.exe';exe.touch()
+  roots=game_roots(exe)
+  old='spritepack/char_portrait_12.ab'
+  current='spritepack/char_portrait_12.fb4931.ab'
+  installed=self.file(roots[0],current)
+  self.file(roots[1],old)
+  self.assertEqual(requested_bundles(roots,[old,current]),[(current,installed)])
+  self.assertEqual(requested_bundles(roots,['wrapper/'+old]),[(current,installed)])
+  self.assertEqual([page[:2] for page in inventory(roots)],[(current,installed)])
+  for prefix in ('Arknights_Data/PersistentData/Bundles','Arknights_Data/StreamingAssets/AB/Windows'):
+   self.assertEqual(overlay_source(exe,prefix+'/'+old),'Arknights_Data/StreamingAssets/AB/Windows/'+current)
  def test_ambiguous_operator_basename_needs_category(self):
   for category in ('chararts','charpack'):self.file(self.roots[1],category+'/char_001_demo.ab')
   self.assertEqual(requested_bundles(self.roots,['char_001_demo.ab']),[])
@@ -26,6 +41,22 @@ class Paths(unittest.TestCase):
   self.file(self.roots[1],'skinpack/char_001_demo.ab')
   with patch('pc_layout._bundle_index',side_effect=AssertionError('Whole game scan')):
    self.assertEqual(requested_bundles(self.roots,['skinpack/char_001_demo.ab']),[('skinpack/char_001_demo.ab',expected)])
+ def test_index_persists_targets_and_chooses_an_area_before_parsing(self):
+  from unittest.mock import patch
+  from original_index import OriginalIndex
+  base=self.file(self.roots[0],'chararts/char_377_gdglow.ab')
+  self.file(self.roots[0],'charpack/char_377_gdglow.ab')
+  self.file(self.roots[1],'chararts/char_377_gdglow.ab')
+  target='illust_char_377_gdglow_1.png'
+  location=self.root/'index.json'
+  index=OriginalIndex(location,self.roots,'version|'+'a'*64)
+  with patch('original_index.bundle_records',return_value=([{'target':target}],[],[])) as records:
+   result=index.find('char_377_gdglow_1.png',None,{'char_377_gdglow'})
+   self.assertEqual(result,[('chararts/char_377_gdglow.ab',base,target)])
+   records.assert_called_once_with(base)
+  index.save()
+  with patch('original_index.os.walk',side_effect=AssertionError('Rebuilt the path index')), patch('original_index.bundle_records',side_effect=AssertionError('Reparsed the original bundle')):
+   self.assertEqual(OriginalIndex(location,self.roots,'version').find('char_377_gdglow_1.png',None,set()),result)
  def test_export_requires_explicit_valid_selection(self):
   from worker import export_selected
   source=self.root/'source';source.mkdir();output=self.root/'out'

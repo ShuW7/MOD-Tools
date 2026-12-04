@@ -5,6 +5,7 @@ import json
 import shutil
 import tempfile
 import time
+from functools import lru_cache
 from pathlib import Path
 
 import ab_mod
@@ -12,12 +13,91 @@ import appearance_assets as appearance
 import ui_cosmetics as ui
 import voice
 from worker import BUNDLE_EXTS, bundle_records, normalized, source_files, ui_targets_for
-from pc_layout import CHARACTER, character_hints, current_bundles, game_roots, read_bindings, relative_path, requested_bundles
+from pc_layout import CHARACTER, character_hints, checked_file, current_bundles, game_roots, read_bindings, relative_path, requested_bundles, preferred_bundle
 
 
 def digest(file):
     with file.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def bundle_build_key(kind, source, source_hash, logical, contributors, approvals=()):
+    payload = [1, kind, source, source_hash, logical, contributors, approvals]
+    return hashlib.sha256(json.dumps(payload, separators=(',', ':')).encode('ascii')).hexdigest()
+
+
+def previous_bundles(reuse, output, source, game_root):
+    if not isinstance(reuse, dict) or not isinstance(reuse.get('root'), str):
+        return None, {}
+    rows = reuse.get('bundles')
+    if not isinstance(rows, list) or len(rows) > 4096:
+        return None, {}
+    root = Path(reuse['root'])
+    if not root.is_absolute() or root.parent != output.parent or root == output:
+        return None, {}
+    try:
+        if root.resolve(strict=True) != root or root.is_relative_to(game_root) or root == source:
+            return None, {}
+        marker = b'arknights-bundles-v1'
+        with checked_file(root, '.qaqr-generated').open('rb') as stream:
+            if stream.read(len(marker) + 1) != marker:
+                return None, {}
+    except (OSError, RuntimeError, ValueError):
+        return None, {}
+    return root, {
+        row['replacement']: row for row in rows
+        if isinstance(row, dict) and isinstance(row.get('replacement'), str) and isinstance(row.get('buildKey'), str)
+    }
+
+
+def reuse_bundle(previous_root, previous, bundle, stage):
+    if not previous or any(previous.get(field) != bundle.get(field) for field in
+                           ('buildKey', 'source', 'replacement', 'logical', 'sourceSha256', 'inputs', 'assetBundle')):
+        return None
+    checksum = previous.get('replacementSha256')
+    resources = previous.get('resources')
+    if (not isinstance(checksum, str) or len(checksum) != 64 or not isinstance(resources, list)
+            or any(not isinstance(value, str) for value in resources)):
+        return None
+    target = stage / bundle['replacement']
+    try:
+        original = checked_file(previous_root, bundle['replacement'])
+        if not original.is_file():
+            return None
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            target.hardlink_to(original)
+        except OSError:
+            shutil.copyfile(original, target)
+        if digest(target) == checksum:
+            return {**bundle, 'replacementSha256': checksum, 'resources': resources}
+    except (OSError, RuntimeError, ValueError):
+        pass
+    target.unlink(missing_ok=True)
+    return None
+
+
+def loose_bundle_plan(source, original_relative, before_hash, relative, targets, alpha_by_key, approved_pairs, input_digest):
+    contributors = []
+    input_files = set()
+    content = set()
+    for target, file in targets:
+        local = file.relative_to(source).as_posix()
+        contributor = (local, input_digest(file))
+        content.add(contributor)
+        input_files.add(local)
+        alpha_file = alpha_by_key.get(normalized(target))
+        alpha = None
+        if alpha_file:
+            alpha_local = alpha_file.relative_to(source).as_posix()
+            input_files.add(alpha_local)
+            alpha = (alpha_local, input_digest(alpha_file))
+        contributors.append((target, contributor, alpha))
+    approvals = sorted(pair for pair in approved_pairs if content.issuperset(pair))
+    key = bundle_build_key('loose', original_relative, before_hash, relative, contributors, approvals)
+    return {'source': original_relative, 'replacement': 'bundles/' + relative, 'sourceSha256': before_hash,
+            'logical': relative, 'inputs': sorted(input_files), 'buildKey': key,
+            'targets': [[target, contributor[0], alpha[0] if alpha else None] for target, contributor, alpha in contributors]}
 
 
 def appearance_fit(image, record):
@@ -137,9 +217,9 @@ def asset_bundle_entries(source, game, scoped, scope):
             raise ValueError(f"AssetBundle Mod {Path(root).name}: {error}")
         for entry in planned:
             target = entry["game_relative"]
-            if target in seen:
+            if target.casefold() in seen:
                 raise ValueError("Multiple AssetBundle Mods replace the same bundle: " + target)
-            seen[target] = entry["file"]
+            seen[target.casefold()] = entry["file"]
             entry["root"] = Path(root)
             if not entry.get("valid"):
                 raise ValueError("Not a Unity AssetBundle file: " + entry["file"].name)
@@ -147,7 +227,7 @@ def asset_bundle_entries(source, game, scoped, scope):
     return entries, []
 
 
-def build_bundles(request):
+def build_bundles(request, original_index=None):
     source = Path(request["source"]).resolve(strict=True)
     roots = game_roots(request.get("gamePath"))
     if not roots:
@@ -158,7 +238,9 @@ def build_bundles(request):
         raise ValueError("Output must be new and outside the game and Mod library")
     scoped = request.get('scopeSource') is not None
     scope = Path(request['scopeSource']).resolve(strict=True) if scoped else None
-    ab_entries, ab_removals = asset_bundle_entries(source, game, scoped, scope)
+    previous_root, reusable = previous_bundles(None if scoped else request.get('reuse'), output, source, game.parent)
+    prepared = request.get('preparedTargets')
+    ab_entries, ab_removals = ([], []) if request.get('preparingMod') or prepared is not None else asset_bundle_entries(source, game, scoped, scope)
     # Even a scoped patch must leave every other enabled AssetBundle Mod alone.
     known_entries = asset_bundle_entries(source, game, False, None)[0] if scoped else ab_entries
     for entry in ab_entries:
@@ -166,7 +248,7 @@ def build_bundles(request):
             raise ValueError('AssetBundle target is missing from the game: ' + entry['game_relative'])
     ab_files = {entry['file'].resolve() for entry in known_entries + ab_entries + ab_removals}
     ab_all_sources = {str(Path(game.parent / entry['source']).resolve()) for entry in known_entries if entry.get('source')}
-    inputs = source_files(source, max_files=100000)
+    inputs = [] if prepared is not None else source_files(source, max_files=100000)
     # A user confirmation approves exact resource pairs, including their bytes.
     # Changed files and ordinary standalone conversions still reject overlaps.
     marker = source / '.qaqr-m4a.json'
@@ -176,7 +258,7 @@ def build_bundles(request):
         approved_pairs = {tuple(sorted((item['file'], item['sha256']) for item in pair)) for pair in deployment.get('approvedResourcePairs', [])}
         priority = {name: index for index, name in enumerate(deployment.get('modOrder', []))}
         inputs.sort(key=lambda file: (priority.get(file.relative_to(source).parts[0], -1), file.as_posix()))
-    bindings = read_bindings(source, max_manifests=10000)
+    bindings = {} if prepared is not None else read_bindings(source, roots, max_manifests=10000)
     resources = []
     by_key = {}
     alpha_by_key = {}
@@ -225,7 +307,7 @@ def build_bundles(request):
             alpha_by_key[alpha_key] = file
             alpha_inputs.add(file)
             continue
-        targets = [target] if target else (ui_targets_for(roots, file.name) or [file.name])
+        targets = [target] if target else ((original_index.aliases(file.name) if original_index else ui_targets_for(roots, file.name)) or [file.name])
         for item_target in targets:
             item = {'file': file, 'key': normalized(item_target), 'bundle': binding.get('bundle')}
             resources.append(item)
@@ -241,8 +323,15 @@ def build_bundles(request):
         previous = request.get('affectedBundles', [])
         if not isinstance(previous, list) or len(previous) > 200:
             raise ValueError('Invalid affected bundle list')
-        affected.update(relative_path(value).casefold() for value in previous)
-        scope_bindings = read_bindings(scope)
+        for value in previous:
+            relative = relative_path(value)
+            if relative.casefold().startswith('arknights_data/'):
+                target = ab_mod.overlay_source(game, relative) or relative
+            else:
+                match = preferred_bundle(roots, relative)
+                target = match[0] if match else relative
+            affected.add(target.casefold())
+        scope_bindings = read_bindings(scope, roots)
         scope_files = [file for file in source_files(scope) if file.suffix.lower() in ('.png', '.skel', '.atlas', '.json', '.wav') and not normalized(file.name).endswith(ALPHA_SUFFIX)]
         scope_items = []
         scope_hints = voice.read_hints(scope)
@@ -293,7 +382,34 @@ def build_bundles(request):
     # track matches per resource entry, not per file.
     matches = {id(item): [] for item in resources if not scoped or (item['bundle'] and item['bundle'].casefold() in affected)}
     removed = []
-    if scoped or all(item['bundle'] for item in resources):
+    if prepared is not None:
+        for group in prepared:
+            relative = relative_path(group['logical'])
+            original = checked_file(game.parent, group['source'])
+            if not any(original.is_relative_to(root) for root in roots):
+                raise ValueError('Invalid indexed bundle path')
+            selected = []
+            for target, input_file, alpha in group['targets']:
+                if '/' in relative_path(target):
+                    raise ValueError('Invalid prepared resource target')
+                selected.append((target, checked_file(source, input_file)))
+                if alpha:
+                    alpha_file = checked_file(source, alpha)
+                    key = normalized(target)
+                    if key in alpha_by_key and alpha_by_key[key] != alpha_file:
+                        raise ValueError('Multiple alpha channel maps target the same texture: ' + target)
+                    alpha_by_key[key] = alpha_file
+            loaded.append((relative, original, digest(original), selected))
+        selected_originals = []
+    elif original_index and not scoped:
+        grouped = {}
+        for item in resources:
+            for relative, original, target in original_index.find(item['key'], item['bundle'], ids):
+                grouped.setdefault((relative, original), []).append((target, item['file']))
+                matches[id(item)].append((relative, target))
+        loaded.extend((relative, original, digest(original), selected) for (relative, original), selected in grouped.items())
+        selected_originals = []
+    elif scoped or all(item['bundle'] for item in resources):
         selected_originals = sorted(requested_bundles(roots, set(requested)), key=lambda item: item[0].casefold())
     else:
         selected_originals = current_bundles(roots, ids, requested)
@@ -301,7 +417,7 @@ def build_bundles(request):
         raise ValueError('A previously loaded game bundle is missing; restart and prepare Mods against the current game version')
     for relative, original in selected_originals:
         before_hash = digest(original)
-        records, _, platforms, env = bundle_records(original, return_env=True)
+        records, _, _ = bundle_records(original)
         selected = []
         for record in records:
             for item in by_key.get(normalized(record['target']), []):
@@ -340,11 +456,20 @@ def build_bundles(request):
         raise ValueError('No unambiguous current PC binding for: ' + ', '.join(sorted(set(missing))[:8]))
     if ambiguous:
         raise ValueError('Specify a bundle in the resource manifest for: ' + ', '.join(sorted(set(ambiguous))[:8]))
+    input_digest = lru_cache(maxsize=None)(digest)
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.qaqr-bundles-', dir=output.parent) as temporary:
         stage = Path(temporary)
         bundles = []
+        reused_count = 0
         for relative, original, before_hash, targets in loaded:
+            bundle = loose_bundle_plan(source, original.relative_to(game.parent).as_posix(), before_hash, relative,
+                                       targets, alpha_by_key, approved_pairs, input_digest)
+            reused = reuse_bundle(previous_root, reusable.get(bundle['replacement']), bundle, stage)
+            if reused:
+                bundles.append(reused)
+                reused_count += 1
+                continue
             from PIL import Image
             from UnityPy.enums import TextureFormat
             if digest(original) != before_hash:
@@ -362,7 +487,7 @@ def build_bundles(request):
             written = {}
             for record, file in selected:
                 oid = identity(record['object'])
-                file_hash = digest(file)
+                file_hash = input_digest(file)
                 if oid in written:
                     previous_file, previous_hash = written[oid]
                     pair = tuple(sorted(((previous_file, previous_hash), (file.relative_to(source).as_posix(), file_hash))))
@@ -390,7 +515,8 @@ def build_bundles(request):
                 changed.append(record["target"])
             audio_expected = []
             audio_resource = None
-            audio_selected = [(record, file) for record, file in selected if record["kind"] == "audio"]
+            final_selected = {identity(record['object']): (record, file) for record, file in selected}
+            audio_selected = [(record, file) for record, file in final_selected.values() if record["kind"] == "audio"]
             if audio_selected:
                 audio_resource, audio_expected = build_voice_bundle(env, audio_selected, relative)
                 changed.extend(record["target"] for record, _file in audio_selected)
@@ -407,7 +533,7 @@ def build_bundles(request):
             for oid, expected in preserved.items():
                 if hashlib.sha256(checked_objects[oid].get_raw_data()).digest() != expected:
                     raise ValueError("An unrelated PC object changed during serialization")
-            for record, file in selected:
+            for record, file in final_selected.values():
                 if record["kind"] == "audio":
                     continue
                 actual = checked_objects[identity(record["object"])].read()
@@ -435,14 +561,8 @@ def build_bundles(request):
                         raise ValueError("Voice clip duration round-trip check failed")
             if digest(original) != before_hash:
                 raise ValueError("Game resources changed during preparation")
-            replacement = 'bundles/' + relative
-            input_files = {file.relative_to(source).as_posix() for _, file in targets}
-            for target, _ in targets:
-                alpha_file = alpha_by_key.get(normalized(target))
-                if alpha_file:
-                    input_files.add(alpha_file.relative_to(source).as_posix())
-            bundles.append({"source": original.relative_to(game.parent).as_posix(), "replacement": replacement, "sourceSha256": before_hash, "replacementSha256": hashlib.sha256(encoded).hexdigest(), "resources": changed, "logical": relative, "inputs": sorted(input_files)})
-            target = stage / replacement
+            bundles.append({**bundle, 'replacementSha256': hashlib.sha256(encoded).hexdigest(), 'resources': changed})
+            target = stage / bundle['replacement']
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(encoded)
         ab_bundles = []
@@ -452,9 +572,6 @@ def build_bundles(request):
             if not source_file.is_file():
                 raise ValueError('AssetBundle target is missing from the game: ' + relative)
             replacement = 'bundles/' + relative
-            target = stage / replacement
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(entry['file'], target)
             inputs = [entry['file'].relative_to(entry['root']).as_posix()]
             if scoped:
                 # Reload filters the bundle index by the deployed Mod id.
@@ -468,7 +585,28 @@ def build_bundles(request):
                     pass
             else:
                 inputs = [entry['file'].relative_to(source).as_posix()]
-            bundle = {"source": source_file.relative_to(game.parent).as_posix(), "replacement": replacement, "sourceSha256": digest(source_file), "replacementSha256": digest(target), "resources": [entry['key']], "logical": relative, "inputs": sorted(set(inputs)), "assetBundle": True}
+            original_relative = source_file.relative_to(game.parent).as_posix()
+            before_hash = digest(source_file)
+            bundle = {'source': original_relative, 'replacement': replacement, 'sourceSha256': before_hash,
+                      'logical': relative, 'inputs': inputs, 'assetBundle': True}
+            matching = reusable.get(replacement)
+            replacement_hash = input_digest(entry['file']) if matching else None
+            reused = None
+            if matching and matching.get('replacementSha256') == replacement_hash:
+                bundle['buildKey'] = bundle_build_key('prebuilt', original_relative, before_hash, relative, [inputs, entry['key'], replacement_hash])
+                reused = reuse_bundle(previous_root, matching, bundle, stage)
+            if reused:
+                reused_count += 1
+            else:
+                target = stage / replacement
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(entry['file'], target)
+                copied_hash = digest(target)
+                if replacement_hash and copied_hash != replacement_hash:
+                    raise ValueError('AssetBundle Mod changed during preparation: ' + relative)
+                replacement_hash = copied_hash
+                bundle['buildKey'] = bundle_build_key('prebuilt', original_relative, before_hash, relative, [inputs, entry['key'], replacement_hash])
+            bundle.update(replacementSha256=replacement_hash, resources=[entry['key']])
             bundles.append(bundle)
             ab_bundles.append(bundle)
         lines = ["QAQR-ARKNIGHTS-PATCH\t1" if scoped else "QAQR-ARKNIGHTS-BUNDLES\t1", "GAME\t" + str(game)]
@@ -489,4 +627,7 @@ def build_bundles(request):
                 if getattr(error, 'winerror', None) not in (5, 32, 33) or output.exists() or attempt == 5:
                     raise
                 time.sleep(0.025 * (attempt + 1))
-        return {"success": True, "bundleCount": len(bundles), "resourceCount": len(matches), "bundles": bundles, "assetBundles": ab_bundles, "shadowedAssetBundles": shadowed, "removedBundles": removed, "objectAndResourceRoundTripVerified": True, "runtimeValidated": False}
+        return {"success": True, "bundleCount": len(bundles), "rebuiltBundleCount": len(bundles) - reused_count,
+                "reusedBundleCount": reused_count, "resourceCount": len(matches), "bundles": bundles,
+                "assetBundles": ab_bundles, "shadowedAssetBundles": shadowed, "removedBundles": removed,
+                "objectAndResourceRoundTripVerified": True, "runtimeValidated": False}

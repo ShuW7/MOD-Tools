@@ -48,13 +48,13 @@ class Config(unittest.TestCase):
         self.assertTrue(entries[0]['valid'])
         self.assertIsNone(entries[0]['source'])
 
-    def test_downloaded_overlay_wins(self):
-        self.game_bundle('Arknights_Data/StreamingAssets/AB/Windows/prefabs/shop/shopkeeper/live_007_closre.ab')
-        overlay = self.game_bundle('Arknights_Data/PersistentData/Bundles/prefabs/shop/shopkeeper/live_007_closre.ab')
+    def test_installed_bundle_wins(self):
+        installed = self.game_bundle('Arknights_Data/StreamingAssets/AB/Windows/prefabs/shop/shopkeeper/live_007_closre.ab')
+        self.game_bundle('Arknights_Data/PersistentData/Bundles/prefabs/shop/shopkeeper/live_007_closre.ab')
         config = self.ini('[mod]\ntype = assetbundle\nkey_root = Arknights_Data/StreamingAssets/AB/Windows/prefabs/shop/shopkeeper\nbundle_root = shopkeeper\n')
         entries = ab_mod.plan(config, self.exe)
-        self.assertEqual(entries[0]['source'], 'Arknights_Data/PersistentData/Bundles/prefabs/shop/shopkeeper/live_007_closre.ab')
-        self.assertEqual(Path(self.game / entries[0]['source']), overlay)
+        self.assertEqual(entries[0]['source'], 'Arknights_Data/StreamingAssets/AB/Windows/prefabs/shop/shopkeeper/live_007_closre.ab')
+        self.assertEqual(Path(self.game / entries[0]['source']), installed)
 
     def test_explicit_map(self):
         (self.mod / 'custom.bin').write_bytes(b'UnityFS' + b'\0' * 8)

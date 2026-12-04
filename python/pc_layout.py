@@ -1,9 +1,10 @@
-"""PC resource paths, with downloaded bundles taking precedence over install data."""
+"""PC resource paths, with installed bundles taking precedence over downloaded data."""
 import json
 import re
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
+from bundle_paths import HOT, INSTALL, logical_name, resolve_bundle
 from appearance_assets import appearance_bundles
 from ui_cosmetics import resolve_bundles as cosmetic_bundles
 import voice as voice_assets
@@ -41,8 +42,7 @@ def game_roots(game_path):
     exe = Path(game_path).resolve()
     if exe.name.lower() != 'arknights.exe' or not exe.is_file():
         raise ValueError('Select Arknights.exe')
-    data = exe.parent / 'Arknights_Data'
-    return [data / 'PersistentData/Bundles', data / 'StreamingAssets/AB/Windows']
+    return [exe.parent / INSTALL, exe.parent / HOT]
 
 
 def character_hints(request):
@@ -55,15 +55,27 @@ def character_hints(request):
 @lru_cache(maxsize=4)
 def _bundle_index(root_values):
     # Keep complete logical paths; a basename alone may identify audio, art and
-    # battle packages simultaneously. PersistentData wins for the same path.
+    # battle packages simultaneously. The first root wins for the same logical path.
     found = {}
+    owners = {}
     for value in root_values:
         root = Path(value)
         if root.is_dir():
             for file in root.rglob('*.ab'):
                 relative = file.relative_to(root).as_posix()
-                found.setdefault(relative.casefold(), (relative, file))
+                if owners.setdefault(logical_name(relative), root) == root:
+                    found.setdefault(relative.casefold(), (relative, file))
     return tuple(found.values())
+
+
+def preferred_bundle(roots, relative):
+    for root in roots:
+        checked_file(root, relative)
+        match = resolve_bundle([root], relative)
+        if match:
+            checked_file(root, match[0])
+            return match
+    return None
 
 
 def requested_bundles(roots, requested):
@@ -73,11 +85,9 @@ def requested_bundles(roots, requested):
         if not isinstance(value, str) or not value.lower().endswith('.ab'):
             continue
         value = relative_path(value)
-        for root in roots:
-            file = checked_file(root, value)
-            if file.is_file():
-                found[value.casefold()] = (value, file)
-                break
+        match = preferred_bundle(roots, value)
+        if match:
+            found[match[0].casefold()] = match
         else:
             unresolved.append(value)
     if not unresolved:
@@ -85,19 +95,21 @@ def requested_bundles(roots, requested):
     indexed = _bundle_index(tuple(str(root) for root in roots))
     by_name = {}
     for relative, file in indexed:
-        by_name.setdefault(file.name.casefold(), []).append((relative, file))
+        by_name.setdefault(logical_name(file.name), []).append((relative, file))
     for value in unresolved:
         if not isinstance(value, str) or not value.lower().endswith('.ab'):
             continue
         value = relative_path(value).casefold()
-        candidates = by_name.get(PurePosixPath(value).name, [])
-        exact = [item for item in candidates if value == item[0].casefold() or value.endswith('/' + item[0].casefold())]
+        candidates = by_name.get(logical_name(PurePosixPath(value).name), [])
+        exact_name = PurePosixPath(value).name
+        value = logical_name(value)
+        exact = [item for item in candidates if value == logical_name(item[0]) or value.endswith('/' + logical_name(item[0]))]
         if len(exact) == 1:
             candidates = exact
         elif len(candidates) > 1:
             parts = value.split('/')
             def score(item):
-                other = item[0].casefold().split('/')
+                other = logical_name(item[0]).split('/')
                 count = 0
                 for a, b in zip(reversed(parts), reversed(other)):
                     if a != b: break
@@ -105,6 +117,8 @@ def requested_bundles(roots, requested):
                 return count
             best = max(map(score, candidates))
             candidates = [item for item in candidates if score(item) == best]
+        if len({logical_name(item[0]) for item in candidates}) == 1:
+            candidates = [item for item in candidates if item[1].name.casefold() == exact_name] or candidates
         if len(candidates) == 1:
             relative, file = candidates[0]
             root = next(root for root in roots if file.is_relative_to(root))
@@ -151,12 +165,18 @@ def current_bundles(roots, ids, requested=()):
         # Voice lines live in one bundle per character and language group.
         for relative, file in voice_assets.resolve_bundles(roots, ids, requested):
             found.setdefault(relative.casefold(), (relative, file))
-    return [found[key] for key in sorted(found)]
+    selected = {}
+    for relative, _ in found.values():
+        match = preferred_bundle(roots, relative)
+        if match:
+            selected[match[0].casefold()] = match
+    return [selected[key] for key in sorted(selected)]
 
 
-def read_bindings(root, *, max_manifests=1000):
+def read_bindings(root, roots=(), *, max_manifests=1000):
     """Read metadata next to each imported Mod, including deployed Mod subfolders."""
     bindings = {}
+    resolved = {}
     manifests = sorted(root.rglob(RESOURCE_MANIFEST))
     if len(manifests) > max_manifests:
         raise ValueError('Too many resource manifests')
@@ -177,5 +197,8 @@ def read_bindings(root, *, max_manifests=1000):
                 raise ValueError('Invalid resource binding')
             if not file.is_file() or file in bindings:
                 raise ValueError('Missing or duplicate resource binding')
-            bindings[file] = {'bundle': bundle, 'target': target}
+            if roots and bundle not in resolved:
+                match = preferred_bundle(roots, bundle)
+                resolved[bundle] = match[0] if match else bundle
+            bindings[file] = {'bundle': resolved.get(bundle, bundle), 'target': target}
     return bindings

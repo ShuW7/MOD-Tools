@@ -1,13 +1,68 @@
 diff --git a/UnityPy/helpers/CompressionHelper.py b/UnityPy/helpers/CompressionHelper.py
-index 922df19..e97174c 100644
 --- a/UnityPy/helpers/CompressionHelper.py
 +++ b/UnityPy/helpers/CompressionHelper.py
-@@ -213,7 +213,7 @@ def chunk_based_compress(data: ByteString, block_info_flag: int, version: int) -
-         uncompressed_chunk = data[uncompressed_offset : uncompressed_offset + chunk_size]
-         compressed_chunk = compress_func(uncompressed_chunk)
- 
+@@ -1,6 +1,7 @@
+ import gzip
+ import lzma
+ import struct
++from concurrent.futures import ThreadPoolExecutor
+ from typing import Callable, Dict, List, Optional, Tuple, Union
+
+ import brotli
+@@ -13,6 +14,9 @@
+ ByteString = Union[bytes, bytearray, memoryview]
+ GZIP_MAGIC: bytes = b"\x1f\x8b"
+ BROTLI_MAGIC: bytes = b"brotli"
++
++_LZ4_WORKERS = 8
++_LZ4_POOL = ThreadPoolExecutor(max_workers=_LZ4_WORKERS, thread_name_prefix="unity-lz4")
+
+
+ # LZMA
+@@ -179,6 +183,25 @@
+             writer.write_u_long(self.offset)
+
+
++def _parallel_lz4_chunks(data, chunk_size, compress_chunk):
++    view = memoryview(data)
++    chunks = (len(view) + chunk_size - 1) // chunk_size
++    max_pending_tasks = _LZ4_WORKERS * 4
++    chunks_per_task = min(8, (chunks + max_pending_tasks - 1) // max_pending_tasks)
++    task_size = chunk_size * chunks_per_task
++    window_size = task_size * max_pending_tasks
++
++    def compress_task(start):
++        batch = (view[offset : offset + chunk_size] for offset in range(start, min(start + task_size, len(view)), chunk_size))
++        return [(chunk, compress_chunk(chunk)) for chunk in batch]
++
++    # Limit queued output on large bundles and emit blocks in input order.
++    for start in range(0, len(view), window_size):
++        offsets = range(start, min(start + window_size, len(view)), task_size)
++        for batch in _LZ4_POOL.map(compress_task, offsets):
++            yield from batch
++
++
+ def chunk_based_compress(data: ByteString, block_info_flag: int, version: int) -> Tuple[ByteString, List[BlockInfo]]:
+     """compresses AssetBundle data based on the block_info_flag
+     LZ4/LZ4HC will be chunk-based compression
+@@ -208,12 +231,15 @@
+
+     block_info = []
+     compressed_data = bytearray()
+-    for uncompressed_offset in range(0, len(data), chunk_size):
++    if switch in (CompressionFlags.LZ4, CompressionFlags.LZ4HC) and len(data) >= chunk_size * _LZ4_WORKERS:
++        chunks = _parallel_lz4_chunks(data, chunk_size, compress_func)
++    else:
++        source = (data[offset : offset + chunk_size] for offset in range(0, len(data), chunk_size))
++        chunks = ((chunk, compress_func(chunk)) for chunk in source)
++
++    for uncompressed_chunk, compressed_chunk in chunks:
+         chunk_flag = block_info_flag
+-        uncompressed_chunk = data[uncompressed_offset : uncompressed_offset + chunk_size]
+-        compressed_chunk = compress_func(uncompressed_chunk)
+-
 -        if len(compressed_data) >= chunk_size:  # compression has no effect, so store as uncompressed
 +        if len(compressed_chunk) >= len(uncompressed_chunk):
              compressed_chunk = uncompressed_chunk
              chunk_flag = block_info_flag ^ switch
- 
+

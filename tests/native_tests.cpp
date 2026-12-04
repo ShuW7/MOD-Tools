@@ -22,6 +22,12 @@ int wmain(int argc, wchar_t** argv) {
         write("../output/test.ab", ark::sha256(replacement)); if (!refuses()) throw std::runtime_error("Traversal was accepted");
         write("test.ab", std::string(64, '0')); if (!refuses()) throw std::runtime_error("Changed output was accepted");
         write("test.ab", ark::sha256(replacement)); std::ofstream(original) << "game update"; if (!refuses()) throw std::runtime_error("Changed game base was accepted");
+        {
+            std::ofstream routes(file, std::ios::binary | std::ios::trunc);
+            routes << "QAQR-ARKNIGHTS-BUNDLES\t2\nGAME\t" << ark::utf8((game / L"Arknights.exe").wstring())
+                   << "\nBUNDLE\tArknights_Data/skinpack/test.ab\ttest.ab\t" << std::string(64, '0') << '\n';
+        }
+        if (ark::readManifest(file, false).entries.size() != 1) throw std::runtime_error("Route-only startup manifest was rejected");
         if (ark::within(root / L"output-other/file.ab", output)) throw std::runtime_error("Prefix sibling accepted");
         {
             std::ofstream bulk(file, std::ios::binary | std::ios::trunc);

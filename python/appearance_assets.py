@@ -13,6 +13,8 @@ updates append to existing pages.  The owning page is therefore resolved from
 the container tables themselves; that lookup only has to decompress the block
 data, not decode any texture.
 """
+from bundle_paths import logical_name
+
 import re
 from pathlib import Path, PurePosixPath
 
@@ -137,7 +139,7 @@ def id_matches(asset, identifiers):
 
 
 def page_sort_key(relative):
-    match = PAGE_INDEX.search(PurePosixPath(relative).name)
+    match = PAGE_INDEX.search(logical_name(PurePosixPath(relative).name))
     return (0, int(match.group(1))) if match else (1, 0)
 
 
@@ -194,8 +196,9 @@ def read_page(file):
 
 
 def inventory(roots):
-    """List appearance page bundles; downloaded data takes precedence."""
+    """List appearance page bundles; earlier roots take precedence for each logical page."""
     found = {}
+    owners = {}
     for root_value in roots:
         root = Path(root_value)
         if not root.is_dir():
@@ -205,6 +208,8 @@ def inventory(roots):
                 if not file.is_file():
                     continue
                 relative = file.relative_to(root).as_posix()
+                if owners.setdefault(logical_name(relative), root) != root:
+                    continue
                 stat = file.stat()
                 found.setdefault(relative.lower(), (relative, file, stat.st_size, stat.st_mtime_ns))
     return tuple(sorted(found.values(), key=lambda item: (page_sort_key(item[0]), item[0].lower())))
@@ -213,7 +218,7 @@ def inventory(roots):
 def entries(roots):
     """Every appearance asset reachable from the selected game installation."""
     pages = inventory(roots)
-    signature = tuple((item[0], item[2], item[3]) for item in pages)
+    signature = tuple((item[1], item[2], item[3]) for item in pages)
     cached = _CACHE.get(signature)
     if cached is not None:
         return cached
