@@ -69,7 +69,7 @@ class OriginalIndex:
                 self.cosmetics[family].append(cosmetics.bundle_id(key))
             group = voice.family_of_bundle(key)
             if group:
-                self.voices[group][normalized(stem)] = stem
+                self.voices[group][stem] = stem
         self.cosmetics = {family: sorted(names, key=len, reverse=True) for family, names in self.cosmetics.items()}
         self.voice_names = {group: sorted(names, key=len, reverse=True) for group, names in self.voices.items()}
 

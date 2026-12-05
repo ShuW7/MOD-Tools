@@ -2,6 +2,7 @@ import os, struct, sys, tempfile, unittest, wave
 from pathlib import Path
 sys.path.insert(0, str(Path(os.environ.get('QAQR_ARKNIGHTS_TOOLS', Path(__file__).resolve().parents[1])) / 'python'))
 import voice
+from worker import bind_sources, source_files
 
 
 class Naming(unittest.TestCase):
@@ -45,6 +46,39 @@ class Hints(unittest.TestCase):
         # Without mod.ini the character can still come from the folder.
         self.assertEqual(voice.target_from_source('char_003_kalts_boc#6/wav/CN_003_12345678.wav', {}), 'voice_cn_char_003_kalts_boc#6_CN_003.wav')
         self.assertIsNone(voice.target_from_source('wav/CN_002.wav', {}))
+
+    def test_configured_mapping_overrides_generated_bindings(self):
+        wav = self.root / 'wav'
+        wav.mkdir()
+        source = wav / '交谈一.wav'
+        source.touch()
+        (wav / 'CN_003.wav').touch()
+        (self.root / 'mod.ini').write_text(
+            '[mod]\ntype=audio\nvoice_group=Voice\ncharacter=char_003_kalts_boc#6\n'
+            'audio_root=wav\nauto_map_by_stem=false\n[map]\nCN_002=交谈一.wav\n', encoding='utf-8')
+        (self.root / '.qaqr-resources.json').write_text(
+            '{"schemaVersion":1,"resources":[{"file":"wav/old.wav","bundle":"old.ab","target":"old.wav"}]}',
+            encoding='utf-8')
+        selected, bindings = bind_sources(self.root, [], source_files(self.root))
+        self.assertEqual(selected, [source])
+        self.assertEqual(bindings[source], {
+            'bundle': 'audio/sound_beta_2/voice/char_003_kalts_boc#6.ab',
+            'target': 'voice_jp_char_003_kalts_boc#6_cn_002.wav',
+        })
+
+    def test_automatic_mapping_defers_to_explicit_clip(self):
+        group = self.root / 'nested'
+        group.mkdir()
+        for name in ('other.wav', 'CN_002_123456789.wav', 'CN_003_987654321.wav'):
+            (group / name).touch()
+        (group / 'mod.ini').write_text(
+            '[mod]\ntype=audio\ncharacter=char_003_kalts\naudio_root=.\nauto_map_by_stem=true\n'
+            '[map]\nCN_002=other.wav\n', encoding='utf-8')
+        selected, bindings = bind_sources(self.root, [], source_files(self.root))
+        self.assertEqual({file.name for file in selected}, {'other.wav', 'CN_003_987654321.wav'})
+        self.assertEqual({row['target'] for row in bindings.values()}, {
+            'voice_cn_char_003_kalts_cn_002.wav', 'voice_cn_char_003_kalts_cn_003.wav',
+        })
 
 
 class Audio(unittest.TestCase):

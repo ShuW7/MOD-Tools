@@ -12,8 +12,8 @@ import ab_mod
 import appearance_assets as appearance
 import ui_cosmetics as ui
 import voice
-from worker import BUNDLE_EXTS, bundle_records, normalized, source_files, ui_targets_for
-from pc_layout import CHARACTER, character_hints, checked_file, current_bundles, game_roots, read_bindings, relative_path, requested_bundles, preferred_bundle
+from worker import BUNDLE_EXTS, bind_sources, bundle_records, normalized, source_files, ui_targets_for
+from pc_layout import CHARACTER, character_hints, checked_file, current_bundles, game_roots, relative_path, requested_bundles, preferred_bundle
 
 
 def digest(file):
@@ -248,7 +248,8 @@ def build_bundles(request, original_index=None):
             raise ValueError('AssetBundle target is missing from the game: ' + entry['game_relative'])
     ab_files = {entry['file'].resolve() for entry in known_entries + ab_entries + ab_removals}
     ab_all_sources = {str(Path(game.parent / entry['source']).resolve()) for entry in known_entries if entry.get('source')}
-    inputs = [] if prepared is not None else source_files(source, max_files=100000)
+    inputs, bindings = ([], {}) if prepared is not None else bind_sources(
+        source, roots, source_files(source, max_files=100000), max_manifests=10000)
     # A user confirmation approves exact resource pairs, including their bytes.
     # Changed files and ordinary standalone conversions still reject overlaps.
     marker = source / '.qaqr-m4a.json'
@@ -258,7 +259,6 @@ def build_bundles(request, original_index=None):
         approved_pairs = {tuple(sorted((item['file'], item['sha256']) for item in pair)) for pair in deployment.get('approvedResourcePairs', [])}
         priority = {name: index for index, name in enumerate(deployment.get('modOrder', []))}
         inputs.sort(key=lambda file: (priority.get(file.relative_to(source).parts[0], -1), file.as_posix()))
-    bindings = {} if prepared is not None else read_bindings(source, roots, max_manifests=10000)
     resources = []
     by_key = {}
     alpha_by_key = {}
@@ -266,8 +266,7 @@ def build_bundles(request, original_index=None):
     voice_hints_cache = {}
 
     def mod_hints(file):
-        parts = file.relative_to(source).parts
-        root = source / parts[0] if len(parts) > 1 else source
+        root = source / file.relative_to(source).parts[0] if deployment.get('owner') == 'qaqr-arknights-v1' else source
         key = str(root)
         if key not in voice_hints_cache:
             voice_hints_cache[key] = voice.read_hints(root)
@@ -290,9 +289,7 @@ def build_bundles(request, original_index=None):
         # namecardstyle prefix or name the style/theme directly.
         target = binding.get('target') or ui.target_from_source(relative) or appearance.target_from_source(relative)
         if not target and file.suffix.lower() == '.wav':
-            parts = file.relative_to(source).parts
-            local = '/'.join(parts[1:]) if len(parts) > 1 else relative
-            target = voice.target_from_source(local, mod_hints(file))
+            target = voice.target_from_source(relative, mod_hints(file))
         name_key = normalized(file.name)
         if name_key.endswith(ALPHA_SUFFIX):
             alpha_key = alpha_base_key(target) if target else None
@@ -331,15 +328,15 @@ def build_bundles(request, original_index=None):
                 match = preferred_bundle(roots, relative)
                 target = match[0] if match else relative
             affected.add(target.casefold())
-        scope_bindings = read_bindings(scope, roots)
-        scope_files = [file for file in source_files(scope) if file.suffix.lower() in ('.png', '.skel', '.atlas', '.json', '.wav') and not normalized(file.name).endswith(ALPHA_SUFFIX)]
+        scope_files, scope_bindings = bind_sources(scope, roots, source_files(scope))
+        scope_files = [file for file in scope_files if file.suffix.lower() in ('.png', '.skel', '.atlas', '.json', '.wav') and not normalized(file.name).endswith(ALPHA_SUFFIX)]
         scope_items = []
         scope_hints = voice.read_hints(scope)
         for file in scope_files:
             binding = scope_bindings.get(file, {})
             target = binding.get('target')
             if not target and file.suffix.lower() == '.wav':
-                target = voice.target_from_source(file.name, scope_hints)
+                target = voice.target_from_source(file.relative_to(scope).as_posix(), scope_hints)
             scope_items.append((normalized(target or file.name), binding.get('bundle')))
         scope_ids = {match.lower() for file in scope_files for match in CHARACTER.findall(file.name)}
         scope_ids.update(character_hints(request))

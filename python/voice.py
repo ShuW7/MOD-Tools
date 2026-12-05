@@ -15,13 +15,18 @@ import struct
 import wave
 from pathlib import Path, PurePosixPath
 
+from ab_mod import read_ini
+from bundle_paths import logical_name
+
 AUDIO_ROOT = "audio/sound_beta_2"
 GROUP_DIRS = {"jp": "voice", "cn": "voice_cn"}
 GROUP_OF_DIR = {value: key for key, value in GROUP_DIRS.items()}
+GROUP_ALIASES = {**GROUP_OF_DIR, "cn": "cn", "jp": "jp", "voice_jp": "jp"}
 UNITY_PREFIX = "[uc]"
 FREQUENCIES = {8000: 1, 11000: 2, 11025: 3, 16000: 4, 22050: 5, 24000: 6, 32000: 7, 44100: 8, 48000: 9}
 CLIP = re.compile(r"^(?P<clip>.+?)_(?P<path>-?\d{6,})$")
 CHARACTER = re.compile(r"char_\d+_[a-z0-9]+(?:_[a-z0-9]+)*(?:#[0-9a-z]+)?", re.I)
+CLIP_NAME = re.compile(r"[a-z0-9_#-]+", re.I)
 
 
 def bundle_relative(group, character):
@@ -38,7 +43,7 @@ def family_of_bundle(file):
 
 
 def bundle_character(file):
-    return PurePosixPath(str(file).replace("\\", "/")).stem
+    return PurePosixPath(logical_name(str(file).replace("\\", "/"))).stem
 
 
 def target_name(group, character, clip):
@@ -87,6 +92,69 @@ def read_hints(root):
     return hints
 
 
+def configured_bindings(root, inputs):
+    """Map WAVs selected by [mod] type=audio and [map] to exact PC resources."""
+    from pc_layout import relative_path
+
+    configs = {}
+    groups = {}
+    for file in inputs:
+        if file.suffix.lower() != ".wav":
+            continue
+        directory = file.parent
+        while True:
+            if directory not in configs:
+                config = read_ini(directory / "mod.ini")
+                configs[directory] = config if config.get("mod", {}).get("type", "").lower() == "audio" else None
+            if configs[directory] is not None:
+                groups.setdefault(directory, []).append(file)
+                break
+            if directory == root:
+                break
+            directory = directory.parent
+
+    bindings = {}
+    for directory, wavs in groups.items():
+        config = configs[directory]
+        mod = config["mod"]
+        character = mod.get("character", "").lower()
+        group = GROUP_ALIASES.get(mod.get("voice_group", "voice_cn").lower())
+        asset_root = mod.get("asset_root", AUDIO_ROOT).replace("\\", "/").lower()
+        if not CHARACTER.fullmatch(character) or not group or asset_root != AUDIO_ROOT:
+            raise ValueError("Invalid audio mod.ini: asset_root / character / voice_group")
+        bundle = bundle_relative(group, character)
+        audio_root = mod.get("audio_root") or "wav"
+        if audio_root != ".":
+            audio_root = relative_path(audio_root.replace("\\", "/"))
+        audio_dir = directory / audio_root
+        files = {file.as_posix().casefold(): file for file in wavs}
+        explicit = {}
+        for clip, filename in config.get("map", {}).items():
+            target = audio_dir / relative_path(filename.replace("\\", "/"))
+            key = target.as_posix().casefold()
+            if not CLIP_NAME.fullmatch(clip) or key not in files or key in explicit:
+                raise ValueError(f"Invalid audio mod.ini mapping: {clip} = {filename}")
+            explicit[key] = clip
+        auto = mod.get("auto_map_by_stem", "true").lower() not in ("false", "0", "no", "off")
+        mapped = set(explicit.values())
+        selected = set()
+        for key, file in files.items():
+            clip = explicit.get(key)
+            if not clip and auto and file.is_relative_to(audio_dir):
+                match = CLIP.fullmatch(file.stem)
+                stem = (match.group("clip") if match else file.stem).lower()
+                if stem not in mapped and CLIP_NAME.fullmatch(stem):
+                    clip = stem
+            if clip in selected:
+                raise ValueError(f"Duplicate clip in audio mod.ini: {clip}")
+            if clip:
+                selected.add(clip)
+            bindings[file] = {"bundle": bundle, "target": target_name(group, character, clip)} if clip else None
+        if not selected:
+            raise ValueError("No WAV selected by audio mod.ini [map]")
+    return bindings, set(groups)
+
+
 def normalize(path_value, clip, hints, character_hint=""):
     """Character and group for a Mod file, from hints or its folder layout."""
     group = hints.get("group") or ""
@@ -111,6 +179,8 @@ def target_from_source(relative, hints, character_hint=""):
     if not name.lower().endswith(".wav"):
         return None
     stem = name[:-4]
+    if re.fullmatch(r"voice_(?:cn|jp)_char_\d+_[a-z0-9_#-]+", stem, re.I):
+        return name
     match = CLIP.match(stem)
     clip = match.group("clip") if match else stem
     if not clip or not re.fullmatch(r"[A-Za-z0-9_#-]+", clip):
@@ -145,7 +215,10 @@ def inventory(roots):
             for file in base.glob("*.ab"):
                 if file.is_file():
                     relative = file.relative_to(root).as_posix()
-                    found.setdefault((group, file.stem), (relative, file))
+                    key = group, bundle_character(file)
+                    current = found.get(key)
+                    if current is None or (current[1].parent == file.parent and file.name.casefold() == f"{key[1]}.ab"):
+                        found[key] = (relative, file)
     return found
 
 

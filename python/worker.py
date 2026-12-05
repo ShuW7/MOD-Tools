@@ -30,6 +30,8 @@ def safe_name(name):
 
 
 def normalized(name):
+    if re.fullmatch(r"voice_(?:cn|jp)_.+\.wav", name, re.I):
+        return name.lower()
     return re.sub(r"(?:\[alphe?\]|_alpha)(?=\.png$)", "[alpha]", name.lower().replace("#", "_").replace("@", "_")).removeprefix("illust_")
 
 
@@ -46,6 +48,13 @@ def source_files(root, *, max_files=20000):
         if len(files) > max_files:
             raise ValueError("Too many files")
     return sorted(files)
+
+
+def bind_sources(root, roots, inputs, **options):
+    audio, audio_dirs = voice.configured_bindings(root, inputs)
+    selected = [file for file in inputs if audio.get(file, True) is not None]
+    bindings = read_bindings(root, roots, voice_bindings=audio, voice_dirs=audio_dirs, **options)
+    return selected, bindings
 
 
 def bundle_records(file, return_env=False):
@@ -499,17 +508,22 @@ def run(request, *, payload_sink=None):
     ab_config = ab_mod.read_config(root)
     if ab_config is not None:
         return ab_report(root, ab_config, request, output)
-    inputs = source_files(root)
-    bindings = read_bindings(root, roots)
+    inputs, bindings = bind_sources(root, roots, source_files(root))
     voice_hints = voice.read_hints(root)
-    hint_character = next(iter(character_hints(request)), "") or voice_hints.get("character", "")
+    hint_character = voice_hints.get("character") or next(iter(character_hints(request)), "")
     bundles = [file for file in inputs if file.suffix.lower() in BUNDLE_EXTS]
     ids = {match.lower() for file in inputs for match in CHARACTER.findall(file.name)}
     ids.update(character_hints(request))
     ids.update(match.lower() for binding in bindings.values() for match in CHARACTER.findall(binding['bundle']))
     if (len(ids) > 40 and request.get('baselineBundles') is None) or len(bundles) > 100:
         raise ValueError("Process one character Mod at a time")
-    requested = [file.relative_to(root).as_posix() for file in inputs] + [item['bundle'] for item in bindings.values()]
+    def source_target(file):
+        relative = file.relative_to(root).as_posix()
+        if file.suffix.lower() == '.wav' and file not in bindings:
+            return voice.target_from_source(relative, voice_hints, hint_character) or relative
+        return relative
+
+    requested = [source_target(file) for file in inputs] + [item['bundle'] for item in bindings.values()]
     exact_bundles = request.get('baselineBundles')
     if exact_bundles is not None:
         if not isinstance(exact_bundles, list) or not exact_bundles or len(exact_bundles) > 100 or any(not isinstance(value, str) or not value.lower().endswith('.ab') for value in exact_bundles):
@@ -545,7 +559,7 @@ def run(request, *, payload_sink=None):
             # are resolved by the appearance / cosmetic alias rules below.
             target = binding.get('target') or ui.target_from_source(source) or appearance.target_from_source(source)
             if not target and file.suffix.lower() == '.wav':
-                target = voice.target_from_source(source, voice_hints, hint_character)
+                target = source_target(file)
             if not target:
                 expanded = ui_targets_for(roots, file.name)
                 if len(expanded) > 1:
@@ -640,7 +654,7 @@ def run(request, *, payload_sink=None):
         choices = candidate_choices(item)
         if not choices:
             choices = appearance_choices(item)
-        if not choices and item.get('file') and item['file'].suffix.lower() == '.wav':
+        if not choices and not item.get('bundle') and item.get('file') and item['file'].suffix.lower() == '.wav':
             choices = voice_choices(item)
         matched = len(choices) == 1
         current = choices[0] if matched else None

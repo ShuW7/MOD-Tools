@@ -173,7 +173,7 @@ def current_bundles(roots, ids, requested=()):
     return [selected[key] for key in sorted(selected)]
 
 
-def read_bindings(root, roots=(), *, max_manifests=1000):
+def read_bindings(root, roots=(), *, max_manifests=1000, voice_bindings=None, voice_dirs=()):
     """Read metadata next to each imported Mod, including deployed Mod subfolders."""
     bindings = {}
     resolved = {}
@@ -191,6 +191,8 @@ def read_bindings(root, roots=(), *, max_manifests=1000):
             raise ValueError('Invalid resource manifest')
         for item in data['resources']:
             file = checked_file(manifest.parent, item['file'])
+            if (voice_bindings is not None and file in voice_bindings) or (file.suffix.lower() == '.wav' and manifest.parent in voice_dirs):
+                continue
             bundle = relative_path(item['bundle'])
             target = relative_path(item['target'])
             if '/' in target or not bundle.lower().endswith('.ab'):
@@ -201,4 +203,12 @@ def read_bindings(root, roots=(), *, max_manifests=1000):
                 match = preferred_bundle(roots, bundle)
                 resolved[bundle] = match[0] if match else bundle
             bindings[file] = {'bundle': resolved.get(bundle, bundle), 'target': target}
+    for file, binding in (voice_bindings or {}).items():
+        if binding is None:
+            continue
+        bundle = binding['bundle']
+        if roots and bundle not in resolved:
+            match = preferred_bundle(roots, bundle)
+            resolved[bundle] = match[0] if match else bundle
+        bindings[file] = {**binding, 'bundle': resolved.get(bundle, bundle)}
     return bindings
